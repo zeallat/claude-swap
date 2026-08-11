@@ -48,6 +48,13 @@ class AutoSwitchSettings:
     cooldown_seconds: float = 300.0
     hysteresis_pct: float = 10.0
     strategy: str = "best"  # "best" (most headroom) or "consume-first" (soonest weekly reset)
+    # Headroom at or below which the active account counts as DESPERATE: the
+    # ranking's ratio margin is bypassed and a candidate that is merely "not
+    # worse" becomes a last-resort target. Default 3.0 == the engine's
+    # SPENT_HEADROOM_PCT, so the shipped behaviour is unchanged; raising it
+    # (10-15) is what unsticks a fleet whose accounts all report the same
+    # headroom through different binding windows.
+    desperation_pct: float = 3.0
     include_api_key_accounts: bool = False
     unhealthy_ticks: int = 3
     # Comma-separated model display name(s) (e.g. "Fable" or "Fable,Opus"),
@@ -117,6 +124,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "hysteresisPct", "hysteresis_pct", "float", 0.0, 50.0,
             help="A target must beat the active account by this many pct",
+        ),
+        SettingSpec(
+            "autoswitch", "desperationPct", "desperation_pct", "float", 0.0, 30.0,
+            help="Below this active headroom, take any not-worse account as a last resort",
         ),
         SettingSpec(
             "autoswitch", "strategy", "strategy", "choice",

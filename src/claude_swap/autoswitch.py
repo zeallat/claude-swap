@@ -147,6 +147,20 @@ HORIZON_HEADROOM_RATIO = 2.0
 # poll intervals). When EVERY candidate is down here, rank by reset instead —
 # sit where quota returns first, however far out — rather than parking on
 # whichever account we happen to hold.
+# Minimum improvement the desperation bypass demands from a candidate bound by
+# the SAME window class as the active account. It exists to block equal and
+# noise-level churn — inside the desperation band a fleet tied on one axis
+# would otherwise rotate once per cooldown forever — while still admitting a
+# real improvement, which inside a band this narrow is what the operator is
+# actually reaching for (3 points -> 10 points is the move worth taking).
+# NOT `hysteresisPct`: that margin (default 10) is sized for the healthy
+# regime, and applying it here would exceed the whole desperation band and
+# refuse every same-class move, which is the stall this bypass exists to end.
+DESPERATION_SAME_CLASS_MARGIN_PCT = 2.0
+
+# Also the DEFAULT of `autoswitch.desperationPct`, which is what the ranking's
+# spent-fallback and desperation bypass actually read: the two must stay in
+# step, since a user who raises the setting is widening exactly this band.
 SPENT_HEADROOM_PCT = 3.0
 
 
@@ -367,6 +381,12 @@ class SwitchEvent(AutoSwitchEvent):
     to_ref: dict | None
     warnings: list[str] = field(default_factory=list)
     dry_run: bool = False
+    # The target was re-admitted by the desperation bypass (the active account
+    # was within `autoswitch.desperationPct` of dead and no candidate met the
+    # ordinary margins). Reported ALONGSIDE the trigger rather than as one:
+    # `trigger` gates cooldown, the no-return bar and the departure record, and
+    # a fifth value there would silently change all three.
+    desperation: bool = False
 
     def _fields(self) -> dict:
         return {
@@ -375,6 +395,7 @@ class SwitchEvent(AutoSwitchEvent):
             "to": self.to_ref,
             "warnings": self.warnings,
             "dryRun": self.dry_run,
+            "desperation": self.desperation,
         }
 
     def human(self) -> str:
@@ -387,7 +408,8 @@ class SwitchEvent(AutoSwitchEvent):
             else "?"
         )
         prefix = "[dry-run] would switch" if self.dry_run else "Switched"
-        return f"{prefix} {src} -> {dst} ({self.trigger})"
+        label = f"{self.trigger}, desperation" if self.desperation else self.trigger
+        return f"{prefix} {src} -> {dst} ({label})"
 
 
 @dataclass(frozen=True)
@@ -557,6 +579,24 @@ def _seven_day_reset_ts(usage: dict | str | None, now: float) -> float | None:
     return None
 
 
+def _binding_window_class(usage: dict | str | None, models: Sequence[str]) -> str | None:
+    """Which KIND of window binds this account: ``"5h"``, ``"7d"`` or
+    ``"scoped"`` (a per-model weekly limit), or ``None`` when unknown.
+
+    Same window set and same ``max(pct)`` pick as ``_binding_recovery_ts`` and
+    ``account_headroom``, so the three can never disagree about which window
+    matters. The class is what ``account_headroom``'s max-collapse throws
+    away: two accounts both reporting 10 points of headroom are not
+    interchangeable when one is held by a five-hour window and the other by a
+    model-weekly one. Only the desperation bypass reads it.
+    """
+    windows = list(oauth.relevant_windows(usage, models))
+    if not windows:
+        return None
+    label, _pct, _resets_at = max(windows, key=lambda w: w[1])
+    return label if label in ("5h", "7d") else "scoped"
+
+
 def _binding_recovery_ts(
     usage: dict | str | None, models: Sequence[str], now: float
 ) -> float:
@@ -674,6 +714,9 @@ class AutoSwitchEngine:
         # longer than the normal interval.
         self._sleep_until_ts: float | None = None
         self._blocked_wait_long = False
+        # Candidates the desperation bypass re-admitted on the ranking this
+        # tick decided on; read only to label the switch event truthfully.
+        self._desperation_picks: set[str] = set()
         # Idle-hold: when the active token expired while Claude Code owns it
         # (and is therefore idle), crawl instead of counting unhealthy ticks.
         # ``_idle_hold_since`` survives across ticks (elapsed-time cap);
@@ -1335,7 +1378,10 @@ class AutoSwitchEngine:
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
-                return self._perform(num, email, trigger, left_snapshot)
+                return self._perform(
+                    num, email, trigger, left_snapshot,
+                    desperation=num in self._desperation_picks,
+                )
             status = self._freshen_target(num, email)
             if status == "identity-conflict":
                 # The slot's credential is alive but belongs to a different
@@ -1366,7 +1412,10 @@ class AutoSwitchEngine:
                 continue
             if status == "skip-live-session":
                 continue
-            return self._perform(num, email, trigger, left_snapshot)
+            return self._perform(
+                num, email, trigger, left_snapshot,
+                desperation=num in self._desperation_picks,
+            )
 
         if systemic or transient_failure:
             self._emit(
@@ -1825,6 +1874,68 @@ class AutoSwitchEngine:
 
         qualifying: list[tuple[tuple, str]] = []
         fallback: list[tuple[tuple, str]] = []
+        desperate: set[str] = set()
+        # The desperation bypass (below) needs the ACTIVE account's binding
+        # class; read once per rank, and only where it can be consulted.
+        active_class = (
+            _binding_window_class(usage.get(current), self._models)
+            if all_above
+            else None
+        )
+
+        def admit_desperate(num: str, h: float, recovery_ts: float) -> None:
+            """Last-resort re-admission for a candidate the margins refused.
+
+            Engages ONLY when the active account is within
+            ``settings.desperation_pct`` of dead. Above that band nothing here
+            runs and the ratio/hysteresis gates decide alone, unchanged.
+
+            Why it must exist: ``account_headroom`` collapses every binding
+            window to ``100 - max(pct)``, so a fleet bound by DIFFERENT windows
+            at the same pct reports one identical number, and `h < active x
+            HORIZON_HEADROOM_RATIO` is then true for every candidate at once —
+            no candidate can ever qualify and the engine is immovable until
+            some account hits a hard 100% and the at-limit escape fires. That
+            escape is correct in kind and merely late; this is the same jump,
+            taken while the session is still alive.
+
+            The binding CLASS is what makes it safe rather than merely
+            permissive, and the rule is asymmetric because the two directions
+            are not the same trade:
+
+            - different class (e.g. 5h-bound → weekly-bound): the constraints
+              are unrelated, so "not worse" is enough — the move buys a
+              different limit, not a better number.
+            - same class: the two accounts are competing on one axis, where
+              equal headroom is exactly the rotation this bypass could
+              otherwise sustain once per cooldown. Require a real improvement
+              by ``DESPERATION_SAME_CLASS_MARGIN_PCT``.
+
+            The no-return bar and the cooldown are untouched and still apply —
+            this only re-admits into `fallback`, which is consulted solely when
+            nothing qualified outright.
+            """
+            if (active_headroom or 0.0) > settings.desperation_pct:
+                return
+            cand_class = _binding_window_class(usage.get(num), self._models)
+            different = (
+                cand_class is not None
+                and active_class is not None
+                and cand_class != active_class
+            )
+            if different:
+                if h < (active_headroom or 0.0):
+                    return
+            elif h < (active_headroom or 0.0) + DESPERATION_SAME_CLASS_MARGIN_PCT:
+                return
+            # Tier 1: strictly below the spent-fallback above, which is a
+            # measured recovery trade rather than a desperation guess. Within
+            # the tier, different-class first, then soonest return, then
+            # headroom — the same (tier, key...) shape the rest of the ranking
+            # uses, so the two fallbacks stay comparable.
+            fallback.append(((1, 0 if different else 1, recovery_ts, -h), num))
+            desperate.add(num)
+
         any_known = False
         for num in oauth_candidates:
             h = headroom.get(num)
@@ -1880,6 +1991,7 @@ class AutoSwitchEngine:
                         # impossible: the target must come back meaningfully
                         # sooner than where we are.
                         if recovery_ts >= active_recovery_ts - RECOVERY_HYSTERESIS_S:
+                            admit_desperate(num, h, recovery_ts)
                             continue
                     else:
                         # Headroom axis, with a RATIO margin. Also a rate bound,
@@ -1889,12 +2001,14 @@ class AutoSwitchEngine:
                         # the one point a strictly-greater test would need.
                         if h < (active_headroom or 0.0) * HORIZON_HEADROOM_RATIO:
                             if (
-                                (active_headroom or 0.0) <= SPENT_HEADROOM_PCT
+                                (active_headroom or 0.0) <= settings.desperation_pct
                                 and h >= (active_headroom or 0.0)
                                 and recovery_ts
                                 < active_recovery_ts - RECOVERY_HYSTERESIS_S
                             ):
                                 fallback.append(((0, recovery_ts, -h), num))
+                            else:
+                                admit_desperate(num, h, recovery_ts)
                             continue
                 elif consume_first:
                     # Purely proactive on reset ordering: below the threshold,
@@ -1946,9 +2060,17 @@ class AutoSwitchEngine:
                 key = (-h,)
             qualifying.append((key, num))
         # Ascending by the strategy's key; list order (sequence order) breaks ties.
+        used_fallback = not qualifying
         qualifying = qualifying or fallback
         qualifying.sort(key=lambda t: t[0])
-        return [num for _, num in qualifying], any_known, active_reset_ts
+        ordered = [num for _, num in qualifying]
+        # Reported, not decided on: a switch taken through the desperation
+        # bypass is a different claim from an ordinary proactive one, and the
+        # event should say so rather than let the log read as a normal move.
+        self._desperation_picks = (
+            {num for num in ordered if num in desperate} if used_fallback else set()
+        )
+        return ordered, any_known, active_reset_ts
 
     # -- adaptive usage scheduling ---------------------------------------------
 
@@ -2102,6 +2224,7 @@ class AutoSwitchEngine:
         email: str,
         trigger: str,
         left: tuple[float | None, float],
+        desperation: bool = False,
     ) -> TickOutcome:
         if self.dry_run:
             current = self.switcher.current_account_number()
@@ -2112,6 +2235,7 @@ class AutoSwitchEngine:
                     from_ref=_ref(current, current_email) if current else None,
                     to_ref=_ref(number, email),
                     dry_run=True,
+                    desperation=desperation,
                 )
             )
             return TickOutcome.SWITCHED
@@ -2167,6 +2291,7 @@ class AutoSwitchEngine:
                 from_ref=result.get("from"),
                 to_ref=result.get("to"),
                 warnings=result.get("warnings", []),
+                desperation=desperation,
             )
         )
         return TickOutcome.SWITCHED
