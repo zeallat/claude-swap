@@ -6716,3 +6716,154 @@ class TestReviewFindings202:
         assert sw.trigger == "at-limit"
 
 
+
+
+class TestDesperationBypass:
+    """`autoswitch.desperationPct`: the escape from the equal-headroom stall.
+
+    `account_headroom` collapses every binding window to `100 - max(pct)`, so
+    accounts held back by DIFFERENT windows at the same percentage all report
+    the same number — and both anti-flap gates are anchored to that number.
+    Measured 2026-08-11: three accounts at 10.0 points each, seven consecutive
+    `no-qualifying-candidate` ticks, and the fleet only moved 21 minutes later
+    when the active account hit a hard 100% and the at-limit escape fired.
+    """
+
+    def _at(self, harness, seconds: float) -> str:
+        return _iso_at(harness.clock.now + seconds)
+
+    def _incident(self, harness) -> dict:
+        """The 2026-08-11 shape: active bound by its 5h window (weekly-rich),
+        two peers bound by their Fable weekly window (5h-free). Every account
+        reports exactly 10.0 points of headroom."""
+        return {
+            "1": {
+                "five_hour": {"pct": 90.0, "resets_at": self._at(harness, 3600)},
+                "seven_day": {"pct": 5.0},
+                "scoped": [{"name": "Fable", "pct": 10.0}],
+            },
+            "2": {
+                "five_hour": {"pct": 0.0, "resets_at": self._at(harness, 1800)},
+                "seven_day": {"pct": 5.0},
+                "scoped": [{"name": "Fable", "pct": 90.0,
+                            "resets_at": self._at(harness, 86400)}],
+            },
+            "3": {
+                "five_hour": {"pct": 0.0, "resets_at": self._at(harness, 1800)},
+                "seven_day": {"pct": 5.0},
+                "scoped": [{"name": "Fable", "pct": 90.0,
+                            "resets_at": self._at(harness, 320000)}],
+            },
+        }
+
+    def _seed(self, temp_home: Path, **kw) -> EngineHarness:
+        h = EngineHarness(temp_home, model="Fable", **kw)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.seed(3, "c@example.com")
+        h.make_live("a@example.com", 1)
+        return h
+
+    def test_incident_moves_to_a_differently_bound_peer(self, temp_home):
+        # desperationPct 10 admits a peer that is merely NOT WORSE, because
+        # its binding window is a different one: the 5h block the active
+        # account is under does not apply there at all.
+        h = self._seed(temp_home, desperation_pct=10.0)
+        assert h.tick_with_usage(self._incident(h)) is TickOutcome.SWITCHED
+        assert h.active_number() == 2, "soonest-returning weekly peer wins"
+        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert sw.trigger == "proactive"
+        assert sw.desperation is True
+        assert sw.to_json()["desperation"] is True
+
+    def test_default_preserves_the_shipped_stall(self, temp_home):
+        # Default 3.0 == SPENT_HEADROOM_PCT: with 10 points of active headroom
+        # the bypass never engages, and the fleet sits exactly as it shipped.
+        h = self._seed(temp_home)
+        assert h.settings.desperation_pct == SPENT_HEADROOM_PCT
+        assert h.tick_with_usage(self._incident(h)) is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "no-qualifying-candidate"
+        ]
+
+    def test_outside_the_band_the_stall_is_untouched(self, temp_home):
+        # Normal regime: 15 points of active headroom against desperationPct
+        # 10. Nothing is bypassed — same refusal, same reason, whatever the
+        # binding classes are.
+        h = self._seed(temp_home, threshold=80.0, desperation_pct=10.0)
+        assert h.tick_with_usage({
+            "1": {"five_hour": {"pct": 85.0, "resets_at": self._at(h, 3600)},
+                  "seven_day": {"pct": 5.0},
+                  "scoped": [{"name": "Fable", "pct": 10.0}]},
+            "2": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 5.0},
+                  "scoped": [{"name": "Fable", "pct": 85.0,
+                              "resets_at": self._at(h, 86400)}]},
+            "3": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 5.0},
+                  "scoped": [{"name": "Fable", "pct": 85.0,
+                              "resets_at": self._at(h, 320000)}]},
+        }) is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+        assert not any(
+            isinstance(e, SwitchEvent) for e in h.events
+        )
+
+    def _same_class(self, h, peer_pct: float) -> dict:
+        """Every account bound by its own 5h window, the active one returning
+        FIRST — so the recovery gate refuses every peer and only the
+        desperation bypass can admit one."""
+        return {
+            "1": {"five_hour": {"pct": 90.0, "resets_at": self._at(h, 600)},
+                  "seven_day": {"pct": 5.0},
+                  "scoped": [{"name": "Fable", "pct": 10.0}]},
+            "2": {"five_hour": {"pct": peer_pct,
+                                "resets_at": self._at(h, 86400)},
+                  "seven_day": {"pct": 5.0},
+                  "scoped": [{"name": "Fable", "pct": 10.0}]},
+            "3": {"five_hour": {"pct": peer_pct,
+                                "resets_at": self._at(h, 320000)},
+                  "seven_day": {"pct": 5.0},
+                  "scoped": [{"name": "Fable", "pct": 10.0}]},
+        }
+
+    def test_same_class_equal_headroom_is_refused(self, temp_home):
+        # The rotation this guard exists for: three accounts inside the
+        # desperation band, all held by the SAME window class at the same
+        # number. "Not worse" would move once per cooldown, forever.
+        h = self._seed(temp_home, threshold=50.0, desperation_pct=10.0)
+        assert h.tick_with_usage(self._same_class(h, 90.0)) is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "no-qualifying-candidate"
+        ]
+
+    def test_same_class_takes_a_real_improvement(self, temp_home):
+        # 45 points against 10 clears the hysteresisPct margin, so the same
+        # comparison that refused the tie takes this one.
+        h = self._seed(temp_home, threshold=50.0, desperation_pct=10.0)
+        assert h.tick_with_usage(self._same_class(h, 55.0)) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert sw.desperation is True
+
+    def test_same_class_takes_the_operators_three_to_ten_move(self, temp_home):
+        """Both accounts bound by their Fable weekly window — the same class —
+        with the active one down to 3 points and a peer holding 10. A 7-point
+        gain is a real improvement, not the noise
+        DESPERATION_SAME_CLASS_MARGIN_PCT exists to refuse, and the active
+        account returning first means only the bypass can take it."""
+        h = self._seed(temp_home, threshold=50.0, desperation_pct=10.0)
+        assert h.tick_with_usage({
+            "1": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 5.0},
+                  "scoped": [{"name": "Fable", "pct": 97.0,
+                              "resets_at": self._at(h, 600)}]},
+            "2": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 5.0},
+                  "scoped": [{"name": "Fable", "pct": 90.0,
+                              "resets_at": self._at(h, 86400)}]},
+            "3": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 5.0},
+                  "scoped": [{"name": "Fable", "pct": 90.0,
+                              "resets_at": self._at(h, 320000)}]},
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert sw.desperation is True
