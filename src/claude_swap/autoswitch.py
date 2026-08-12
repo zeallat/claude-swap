@@ -163,6 +163,16 @@ DESPERATION_SAME_CLASS_MARGIN_PCT = 2.0
 # step, since a user who raises the setting is widening exactly this band.
 SPENT_HEADROOM_PCT = 3.0
 
+# Rolling window the hop budget (`autoswitch.maxSwitchesPerHour`) counts over.
+# An hour is long enough that a real burn-down's legitimate burst fits under a
+# sane cap, and short enough that the alarm is still same-session news.
+HOP_BUDGET_WINDOW_S = 3600.0
+
+# How many departures the no-return memory keeps. Bounds the state file
+# against an engine that has been running for months; comfortably more than
+# `noReturnWindowMin` can hold at the cooldown floor.
+RECENTLY_LEFT_MAX = 32
+
 
 def _recovery_is_useful(
     candidate_recovery_ts: float,
@@ -670,6 +680,59 @@ def _headroom_by_account(
     }
 
 
+def _snapshot_fingerprint(
+    usage: dict[str, dict | str | None],
+    models: tuple[str, ...],
+) -> str:
+    """Identity of the evidence a switch decision was taken on.
+
+    SWITCHING ON EVIDENCE IDENTICAL TO THE EVIDENCE THAT PRODUCED THE LAST
+    SWITCH CANNOT IMPROVE ANYTHING. An idle fleet reports the same numbers on
+    every tick, so every cooldown expiry re-derives the same verdict and the
+    engine rotates forever on a static world state. Recording this at the
+    commit point and refusing a repeat is the one guard that sits BELOW all
+    the ranking gates, so it does not care which of them admitted the hop.
+
+    Exactly the decision surface, and nothing else: every window that
+    `relevant_windows` says gates an account (label, pct, reset). Fetch
+    metadata is excluded and percentages are quantized to 0.1 pt: include the
+    noise and the fingerprint never matches, round harder and it hides real
+    movement. A reset rolling over legitimately clears it — that IS new
+    information.
+
+    WHO IS ACTIVE IS NOT IN HERE, deliberately, even though it is part of the
+    evidence: a switch changes the active account by definition, so folding it
+    in would make the stored fingerprint differ from the next tick's ALWAYS
+    and the guard would never fire once. The active is stored beside the
+    fingerprint as the account we LANDED on and compared separately, which
+    gets the property that was actually wanted — identical numbers under the
+    active this engine chose is a settled decision, identical numbers under
+    an active the user picked by hand is not.
+    """
+    rows = []
+    for num in sorted(usage):
+        value = usage[num]
+        windows = oauth.relevant_windows(
+            value if isinstance(value, dict) else None, models
+        )
+        rows.append(
+            (
+                num,
+                sorted(
+                    (
+                        [label, round(pct, 1), resets_at]
+                        for label, pct, resets_at in windows
+                    ),
+                    # `resets_at` is `str | None`, which does not order
+                    # against itself; labels are unique in practice but the
+                    # key must not depend on that.
+                    key=lambda w: (w[0], w[1], w[2] or ""),
+                ),
+            )
+        )
+    return json.dumps(rows, sort_keys=True, separators=(",", ":"))
+
+
 class AutoSwitchEngine:
     """Threshold-policy auto-switcher over a :class:`ClaudeAccountSwitcher`.
 
@@ -1089,9 +1152,16 @@ class AutoSwitchEngine:
                 return TickOutcome.NO_ACTION
             trigger = "failover"
 
-        if trigger in ("proactive", "consume-first") and self._in_cooldown(state):
-            self._emit(NoSwitchEvent(reason="cooldown"))
-            return TickOutcome.NO_ACTION
+        if trigger in ("proactive", "consume-first"):
+            if self._in_cooldown(state):
+                self._emit(NoSwitchEvent(reason="cooldown"))
+                return TickOutcome.NO_ACTION
+            # Re-checked under the state lock in `_perform`, like the cooldown
+            # above: this leg only saves the ranking work.
+            spent = self._hop_budget_spent(state)
+            if spent is not None:
+                self._emit(NoSwitchEvent(reason="hop-budget", detail=spent))
+                return TickOutcome.NO_ACTION
 
         # -- candidate selection ------------------------------------------
         candidates = [
@@ -1200,7 +1270,7 @@ class AutoSwitchEngine:
                 kw["now"],
                 kw["current"],
             )
-            no_return = self._no_return_account(
+            no_return = self._no_return_accounts(
                 trigger,
                 state,
                 kw["headroom"],
@@ -1210,7 +1280,7 @@ class AutoSwitchEngine:
                 kw["current"],
             )
             ranked = self._rank_candidates(no_return=no_return, **kw)
-            if no_return is not None and not ranked[0] and recovered:
+            if no_return and not ranked[0] and recovered:
                 unbarred = self._rank_candidates(no_return=None, **kw)
                 if unbarred[0]:
                     return unbarred
@@ -1352,6 +1422,10 @@ class AutoSwitchEngine:
             active_headroom,
             _binding_recovery_ts(usage.get(current), self._models, decided_now),
         )
+        # Taken from that same decided snapshot, for the same reason: the
+        # fingerprint must name the evidence the ranking actually used, or the
+        # no-progress guard compares against a reading nobody decided on.
+        decision_fingerprint = _snapshot_fingerprint(usage, self._models)
         transient_failure = False
         systemic = ""
         for num in ordered:
@@ -1381,6 +1455,7 @@ class AutoSwitchEngine:
                 return self._perform(
                     num, email, trigger, left_snapshot,
                     desperation=num in self._desperation_picks,
+                    fingerprint=decision_fingerprint,
                 )
             status = self._freshen_target(num, email)
             if status == "identity-conflict":
@@ -1415,6 +1490,7 @@ class AutoSwitchEngine:
             return self._perform(
                 num, email, trigger, left_snapshot,
                 desperation=num in self._desperation_picks,
+                fingerprint=decision_fingerprint,
             )
 
         if systemic or transient_failure:
@@ -1429,6 +1505,80 @@ class AutoSwitchEngine:
             return TickOutcome.ERROR
         self._emit(NoSwitchEvent(reason="no-viable-target"))
         return TickOutcome.BLOCKED
+
+    def _no_return_accounts(
+        self,
+        trigger: str,
+        state: dict,
+        headroom: dict[str, float | None],
+        active_headroom: float | None,
+        recovered: bool,
+        settings: AutoSwitchSettings,
+        current: str | None = None,
+    ) -> frozenset[str]:
+        """Every account barred as a target this tick.
+
+        THE 1-DEEP BAR IS NOT ENOUGH ABOVE n=2. It refuses to undo the LAST
+        move, so with three accounts there is always a third un-barred peer
+        and ping-pong becomes rotation: measured, `1 -> 3 -> 2 -> 1` six times
+        over 104 minutes, every hop legal under a bar that saw only its
+        immediate predecessor. Remembering every departure inside
+        `noReturnWindowMin` removes the third peer, which is the same guard
+        this module already believes in generalised from n=2 to n=N.
+
+        Two memories, not one, and they are not interchangeable. The 1-deep
+        bar below carries the release legs — the ratio, `recovered`, the
+        landing scope — because undoing the immediately preceding move is a
+        specific claim with a specific escape. The window is a blunter
+        statement (`we have already tried this account recently, and nothing
+        has come back since`) and needs no per-account release: it expires.
+        The union is what the ranking sees, and `_rank`'s unbar-everything
+        retry still covers both, so a window that swallows the whole fleet
+        cannot strand the engine.
+
+        SCOPED like every sibling gate: `at-limit` and `failover` are exempt,
+        so a dead active always escapes. `noReturnWindowMin = 0` degenerates
+        to exactly the 1-deep behaviour.
+        """
+        one_deep = self._no_return_account(
+            trigger, state, headroom, active_headroom, recovered, settings, current
+        )
+        window = self._recently_left(trigger, state, settings)
+        came_from = state.get("lastSwitchFrom")
+        landed_on = state.get("lastSwitchTo")
+        if landed_on is not None and current is not None and str(landed_on) != str(current):
+            # A hand switch already undid this engine's last move, so it is no
+            # longer standing where it put itself and none of its recent
+            # departures are a flip it could still be walking back. The 1-deep
+            # bar drops for that reason; the window has to drop for it too, or
+            # the scope it documents would be half-applied.
+            return frozenset()
+        if one_deep is None and came_from is not None:
+            # The 1-deep bar RELEASED the account we last left — it now beats
+            # the active outright, which is a move the outbound leg would have
+            # made on its own merits. The window must not re-bar what the
+            # release just admitted. Older entries keep their bar: nothing has
+            # said anything about them.
+            window.discard(str(came_from))
+        barred = {one_deep} if one_deep is not None else set()
+        return frozenset(barred | window)
+
+    def _recently_left(
+        self, trigger: str, state: dict, settings: AutoSwitchSettings
+    ) -> set[str]:
+        """Accounts switched away from within ``noReturnWindowMin``."""
+        window_s = settings.no_return_window_min * 60.0
+        if trigger not in ("proactive", "consume-first") or window_s <= 0:
+            return set()
+        floor = self.clock() - window_s
+        left: set[str] = set()
+        for entry in state.get("recentlyLeft") or []:
+            if not isinstance(entry, dict):
+                continue
+            at, num = entry.get("at"), entry.get("num")
+            if isinstance(at, (int, float)) and at >= floor and num is not None:
+                left.add(str(num))
+        return left
 
     def _no_return_account(
         self,
@@ -1807,7 +1957,7 @@ class AutoSwitchEngine:
         trigger: str,
         consume_first: bool,
         oauth_candidates: list[str],
-        no_return: str | None,
+        no_return: str | frozenset[str] | set[str] | None,
         usage: dict[str, dict | str | None],
         headroom: dict[str, float | None],
         current: str,
@@ -1821,7 +1971,18 @@ class AutoSwitchEngine:
         no state writes — so the consume-first two-phase commit can run it
         twice per tick: on the stored snapshot to decide provisionally, then
         on the escalated refetch to re-verify before switching.
+
+        ``no_return`` is a set of barred accounts; a bare ``str`` is accepted
+        as the one-element case it used to be, so a caller holding a single
+        account need not wrap it.
         """
+        barred = (
+            frozenset()
+            if no_return is None
+            else frozenset([no_return])
+            if isinstance(no_return, str)
+            else frozenset(no_return)
+        )
         # consume-first ranks by soonest weekly reset; a proactive (below-
         # threshold) target must reset strictly sooner than where we are.
         active_reset_ts = (
@@ -1944,8 +2105,8 @@ class AutoSwitchEngine:
             any_known = True          # it EXISTS and is readable either way
             if h <= 0:
                 continue  # itself at its limit — never a target
-            if num == no_return:
-                continue  # the account we just left; see _no_return_account
+            if num in barred:
+                continue  # an account we recently left; see _no_return_accounts
             reset_ts = (
                 _seven_day_reset_ts(usage.get(num), now) if consume_first else None
             )
@@ -2225,9 +2386,28 @@ class AutoSwitchEngine:
         trigger: str,
         left: tuple[float | None, float],
         desperation: bool = False,
+        fingerprint: str | None = None,
     ) -> TickOutcome:
+        current = self.switcher.current_account_number()
+        if trigger in ("proactive", "consume-first") and self._no_progress(
+            self._read_state(), fingerprint, current
+        ):
+            # AHEAD of the dry-run return, unlike the locked re-check below:
+            # a dry run that reports a switch the real engine would refuse is
+            # a health check that lies. Read unlocked because a stale answer
+            # here only costs a re-check under the lock a moment later.
+            self._emit(
+                NoSwitchEvent(
+                    reason="no-progress",
+                    detail=(
+                        "usage is unchanged since the last switch; "
+                        "nothing new to decide on"
+                    ),
+                )
+            )
+            return TickOutcome.NO_ACTION
+
         if self.dry_run:
-            current = self.switcher.current_account_number()
             current_email = self.switcher.account_email(current) if current else ""
             self._emit(
                 SwitchEvent(
@@ -2248,9 +2428,29 @@ class AutoSwitchEngine:
         # state lock.
         with self._state_lock():
             state = self._read_state()
-            if trigger in ("proactive", "consume-first") and self._in_cooldown(state):
-                self._emit(NoSwitchEvent(reason="cooldown"))
-                return TickOutcome.NO_ACTION
+            if trigger in ("proactive", "consume-first"):
+                if self._in_cooldown(state):
+                    self._emit(NoSwitchEvent(reason="cooldown"))
+                    return TickOutcome.NO_ACTION
+                # Both guards are re-asked HERE, under the state lock, for the
+                # same reason the cooldown is: this is the one place the
+                # two-phase consume-first path and a loop/cron race both pass
+                # through, so neither can be re-derived past them.
+                if self._no_progress(state, fingerprint, current):
+                    self._emit(
+                        NoSwitchEvent(
+                            reason="no-progress",
+                            detail=(
+                                "usage is unchanged since the last switch; "
+                                "nothing new to decide on"
+                            ),
+                        )
+                    )
+                    return TickOutcome.NO_ACTION
+                spent = self._hop_budget_spent(state)
+                if spent is not None:
+                    self._emit(NoSwitchEvent(reason="hop-budget", detail=spent))
+                    return TickOutcome.NO_ACTION
 
             result = self.switcher.switch_to(number, json_output=True)
             if not result or not result.get("switched"):
@@ -2283,6 +2483,37 @@ class AutoSwitchEngine:
             # nulls then runs the wrong legs. Record it directly so the
             # reader never has to guess.
             state["leftTrigger"] = trigger
+            # The anti-churn memories. `lastSwitchFingerprint` is the evidence
+            # this switch was decided on, `recentlyLeft` every account we have
+            # walked away from lately, `switchHistory` the hop budget's ring.
+            # All three pruned on write so the file cannot grow without bound
+            # and a reader never has to know how old the entries are.
+            now = state["lastSwitchAt"]
+            state["lastSwitchFingerprint"] = fingerprint
+            came_from = state["lastSwitchFrom"]
+            recently_left = [
+                e
+                for e in (state.get("recentlyLeft") or [])
+                if isinstance(e, dict) and isinstance(e.get("at"), (int, float))
+            ]
+            if came_from is not None:
+                recently_left = [
+                    e for e in recently_left if str(e.get("num")) != str(came_from)
+                ]
+                recently_left.append({"num": str(came_from), "at": now})
+            state["recentlyLeft"] = recently_left[-RECENTLY_LEFT_MAX:]
+            history = [
+                t
+                for t in (state.get("switchHistory") or [])
+                if isinstance(t, (int, float)) and t >= now - HOP_BUDGET_WINDOW_S
+            ]
+            if trigger in ("proactive", "consume-first"):
+                # ONLY the hops the budget governs are charged against it. A
+                # failover or at-limit escape is not discretionary — counting
+                # it would let a burst of emergencies spend the budget and
+                # then suppress the proactive move that recovers from them.
+                history.append(now)
+            state["switchHistory"] = history
             atomic_write_json(self.state_path, state)
 
         self._emit(
@@ -2303,6 +2534,64 @@ class AutoSwitchEngine:
         if not isinstance(last, (int, float)):
             return False
         return (self.clock() - last) < self.settings.cooldown_seconds
+
+    def _recent_switch_times(self, state: dict, now: float) -> list[float]:
+        """Switch timestamps still inside the rolling hop-budget window."""
+        floor = now - HOP_BUDGET_WINDOW_S
+        history = state.get("switchHistory")
+        if not isinstance(history, list):
+            return []
+        return sorted(
+            t for t in history if isinstance(t, (int, float)) and t >= floor
+        )
+
+    def _hop_budget_spent(self, state: dict) -> str | None:
+        """Detail line when this hour's proactive switch budget is used up.
+
+        NOT A FIX — AN ALARM. It does not care which gate admitted a hop, so
+        it is the one guard a future ranking bug cannot walk around, and the
+        distinct `hop-budget` reason is what turns "the engine churned all
+        night and nobody noticed" into a line the tick script can surface
+        within the hour. Trigger-scoped like the cooldown, so `at-limit` and
+        `failover` still escape and a genuinely dying fleet is never trapped.
+        """
+        cap = self.settings.max_switches_per_hour
+        history = state.get("switchHistory")
+        if cap <= 0 or not isinstance(history, list) or len(history) < cap:
+            return None  # cannot be over budget; do not even read the clock
+        now = self.clock()
+        recent = self._recent_switch_times(state, now)
+        if len(recent) < cap:
+            return None
+        drains_in = (recent[0] + HOP_BUDGET_WINDOW_S) - now
+        return (
+            f"{len(recent)} switches in the last hour (cap {cap}); "
+            f"proactive switching resumes in {max(0.0, drains_in) / 60:.0f} min"
+        )
+
+    def _no_progress(
+        self, state: dict, fingerprint: str | None, current: str | None
+    ) -> bool:
+        """Would this switch be decided on the evidence that decided the last?
+
+        See `_snapshot_fingerprint`. Held deliberately below every ranking
+        gate: it makes no claim about which account is better, only that
+        nothing has changed since we last acted on that same question.
+
+        Both halves must match. The numbers alone would keep refusing after a
+        hand switch put the engine somewhere it never chose — where the same
+        readings are a question it has NOT answered yet.
+        """
+        if not self.settings.require_state_change or fingerprint is None:
+            return False
+        if state.get("lastSwitchFingerprint") != fingerprint:
+            return False
+        landed_on = state.get("lastSwitchTo")
+        return (
+            landed_on is not None
+            and current is not None
+            and str(landed_on) == str(current)
+        )
 
     def _check_model_names(
         self, quarantined: set[str], usage: dict[str, dict | str | None]
