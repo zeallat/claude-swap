@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import itertools
 import json
 import os
 import threading
@@ -28,6 +30,7 @@ from claude_swap.autoswitch import (
     TickOutcome,
     UnquarantineEvent,
     _recovery_is_useful,
+    _snapshot_fingerprint,
     pct_label,
 )
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
@@ -4911,7 +4914,17 @@ class TestHorizonAxisDoesNotFlap:
         # ahead of the active by the same margins.
         h.make_live("b@example.com", 2)
         h.clock.advance(301.0)
-        h.engine._mutate_state(lambda st: st.pop("lastSwitchFrom", None))
+        # Every anti-churn memory, not just the 1-deep bar: `recentlyLeft`
+        # bars the same account, and this control deliberately replays the
+        # PREVIOUS tick's numbers, which the no-progress guard refuses on
+        # sight. Leave either in place and the control proves nothing.
+        h.engine._mutate_state(
+            lambda st: (
+                st.pop("lastSwitchFrom", None),
+                st.pop("recentlyLeft", None),
+                st.pop("lastSwitchFingerprint", None),
+            )
+        )
         assert h.tick_with_usage(second) is TickOutcome.SWITCHED
         assert h.active_number() == 1, (
             "premise: unbarred, the account we left returns soonest and IS the "
@@ -5928,10 +5941,12 @@ class TestHorizonAxisDoesNotFlap:
         # check, ranking now, left_snapshot re-read, freshen expiry check,
         # _perform's lastSwitchAt) with a couple of spares so neither code
         # path can exhaust the sequence.
-        clock_values = iter([
-            ranking_now, ranking_now, stale_reread,
-            stale_reread, stale_reread, stale_reread,
-        ])
+        # The tail repeats rather than running out: the anti-churn guards read
+        # the clock too, and this test is about WHICH read `leftRecoveryAt`
+        # comes from, not about how many reads a tick makes.
+        clock_values = itertools.chain(
+            [ranking_now, ranking_now], itertools.repeat(stale_reread)
+        )
         with patch.object(h.engine, "clock", side_effect=lambda: next(clock_values)):
             outcome = h.tick_with_usage({
                 "1": _usage(95, reset_at),
@@ -6867,3 +6882,303 @@ class TestDesperationBypass:
         assert h.active_number() == 2
         sw = next(e for e in h.events if isinstance(e, SwitchEvent))
         assert sw.desperation is True
+
+
+class TestAntiChurnGuards:
+    """The three guards that ended the 2026-08-11 overnight rotation.
+
+    Measured that night: three accounts inside a widened desperation band,
+    `1 -> 3 -> 2 -> 1` six times over 104 minutes, one hop per cooldown, on
+    usage readings that were byte-identical from 10:34 to 11:37 — nothing was
+    consuming, so every cooldown expiry re-derived the identical verdict. No
+    single ranking gate saw the loop: the 1-deep no-return bar refuses only
+    the immediately preceding move, so at n=3 a third un-barred peer always
+    survived, and each hop was admitted by whichever of the desperation
+    branches happened to be true for that pair.
+
+    Hence three guards at three different altitudes, none of them a ranking
+    gate: `requireStateChange` refuses to act twice on the same evidence,
+    `noReturnWindowMin` removes the third peer, `maxSwitchesPerHour` caps and
+    ANNOUNCES whatever the first two failed to anticipate.
+    """
+
+    def _at(self, harness, seconds: float) -> str:
+        return _iso_at(harness.clock.now + seconds)
+
+    def _seed(self, temp_home: Path, n: int = 3, **kw) -> EngineHarness:
+        h = EngineHarness(temp_home, **kw)
+        for num, email in list(enumerate("abcd", start=1))[:n]:
+            h.seed(num, f"{email}@example.com")
+        h.make_live("a@example.com", 1)
+        return h
+
+    def _incident(self, harness) -> dict:
+        """The rotating fleet, frozen: three accounts equally spent, deep
+        inside the desperation band, separated only by how soon their binding
+        window comes back. Every reset is an ABSOLUTE string, so replaying the
+        dict feeds the engine byte-identical evidence the way that night's
+        idle fleet did.
+
+        Measured with all three guards off: `1 -> 3`, and once the 1-deep bar
+        lets go of 1, `3 -> 2` — the rotation, on numbers that never moved.
+        """
+        return {
+            "1": {"five_hour": {"pct": 90.0, "resets_at": self._at(harness, 3600)},
+                  "seven_day": {"pct": 5.0}},
+            "2": {"five_hour": {"pct": 90.0, "resets_at": self._at(harness, 1800)},
+                  "seven_day": {"pct": 5.0}},
+            "3": {"five_hour": {"pct": 90.0, "resets_at": self._at(harness, 900)},
+                  "seven_day": {"pct": 5.0}},
+        }
+
+    # -- C: the no-progress guard ------------------------------------------
+
+    def test_the_frozen_fleet_rotates_exactly_once(self, temp_home):
+        """The incident replayed: identical readings, tick after tick.
+
+        The FIRST hop still happens — the evidence is new and the ranking is
+        entitled to act on it. Every hop after it is refused, because it would
+        be the same decision re-derived from the same numbers. 17 of the
+        night's 18 switches disappear here.
+        """
+        h = self._seed(temp_home, desperation_pct=12.0,
+                       no_return_window_min=0.0)
+        frozen = self._incident(h)
+
+        assert h.tick_with_usage(frozen) is TickOutcome.SWITCHED
+        landed = h.active_number()
+        assert landed != 1
+
+        for _ in range(6):
+            h.clock.advance(301.0)   # past the cooldown, as that night did
+            h.tick_with_usage(frozen)
+
+        switches = [e for e in h.events if isinstance(e, SwitchEvent)]
+        assert len(switches) == 1, (
+            f"{len(switches)} switches on a fleet whose numbers never moved — "
+            "a decision re-derived from identical evidence is the same "
+            "decision, and repeating it cannot help"
+        )
+        assert h.active_number() == landed
+        assert "no-progress" in [
+            e.reason for e in h.events if isinstance(e, NoSwitchEvent)
+        ]
+
+    def _up_to_the_second_hop(self, h, frozen: dict) -> None:
+        """The first hop, then the ticks the 1-deep bar answers on its own.
+
+        Measured with the guards off, the incident fleet hops again on the
+        FOURTH tick — the first three are the bar and the cooldown doing what
+        they already did that night. Everything interesting happens after.
+        """
+        assert h.tick_with_usage(frozen) is TickOutcome.SWITCHED
+        for _ in range(2):
+            h.clock.advance(301.0)
+            assert h.tick_with_usage(frozen) is not TickOutcome.SWITCHED
+        h.clock.advance(301.0)
+
+    def _reasons(self, h) -> list[str]:
+        return [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+
+    def test_a_number_moving_releases_the_guard(self, temp_home):
+        """The guard's whole claim is about UNCHANGED evidence, so the moment
+        anything moves it must get out of the way — this is the leg that keeps
+        it from becoming a permanent stall."""
+        h = self._seed(temp_home, desperation_pct=12.0,
+                       no_return_window_min=0.0)
+        frozen = self._incident(h)
+        self._up_to_the_second_hop(h, frozen)
+
+        moved = copy.deepcopy(frozen)
+        moved["1"]["five_hour"]["pct"] = 90.1     # one tenth of a point
+        assert h.tick_with_usage(moved) is TickOutcome.SWITCHED, (
+            "0.1 pt is the quantum the fingerprint keeps; below it the guard "
+            "would be blind to real movement"
+        )
+
+    def test_a_hand_switch_is_not_a_decision_this_engine_made(self, temp_home):
+        """Same numbers under an active the USER picked is a question the
+        engine has not answered yet, so the guard must not refuse it."""
+        h = self._seed(temp_home, desperation_pct=12.0,
+                       no_return_window_min=0.0)
+        frozen = self._incident(h)
+        self._up_to_the_second_hop(h, frozen)
+        assert h.tick_with_usage(frozen) is not TickOutcome.SWITCHED
+        assert self._reasons(h)[-1] == "no-progress", "premise: the guard is what refuses here"
+
+        h.make_live("a@example.com", 1)          # user goes back by hand
+        h.clock.advance(301.0)
+        before = len(h.events)
+        assert h.tick_with_usage(frozen) is TickOutcome.SWITCHED, (
+            "refused an active the engine never chose — the guard only owns "
+            "the account it landed on itself"
+        )
+        assert "no-progress" not in [
+            e.reason for e in h.events[before:] if isinstance(e, NoSwitchEvent)
+        ]
+
+    # -- A: the time-windowed no-return memory ------------------------------
+
+    def _drifting(self, h, active_pct, one_pct, three_pct) -> dict:
+        """All three accounts bound by their 5h window, resets far out, so the
+        ranking is on the headroom axis and nothing is desperate."""
+        return {
+            "1": {"five_hour": {"pct": one_pct,
+                                "resets_at": self._at(h, 400 * 3600)},
+                  "seven_day": {"pct": 0.0}},
+            "2": {"five_hour": {"pct": active_pct,
+                                "resets_at": self._at(h, 400 * 3600)},
+                  "seven_day": {"pct": 0.0}},
+            "3": {"five_hour": {"pct": three_pct,
+                                "resets_at": self._at(h, 400 * 3600)},
+                  "seven_day": {"pct": 0.0}},
+        }
+
+    def _two_hops_then(self, h) -> TickOutcome:
+        """`1 -> 3`, then `3 -> 2`, then a tick whose only live targets are the
+        two accounts already left. Numbers move on every tick, so the
+        no-progress guard is not what answers the third one."""
+        assert h.tick_with_usage({
+            "1": {"five_hour": {"pct": 95.0, "resets_at": self._at(h, 400 * 3600)},
+                  "seven_day": {"pct": 0.0}},
+            "2": {"five_hour": {"pct": 50.0, "resets_at": self._at(h, 400 * 3600)},
+                  "seven_day": {"pct": 0.0}},
+            "3": {"five_hour": {"pct": 20.0, "resets_at": self._at(h, 400 * 3600)},
+                  "seven_day": {"pct": 0.0}},
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 3, "premise: the first hop is 1 -> 3"
+
+        h.clock.advance(301.0)
+        assert h.tick_with_usage({
+            "1": {"five_hour": {"pct": 60.0, "resets_at": self._at(h, 400 * 3600)},
+                  "seven_day": {"pct": 0.0}},
+            "2": {"five_hour": {"pct": 20.0, "resets_at": self._at(h, 400 * 3600)},
+                  "seven_day": {"pct": 0.0}},
+            "3": {"five_hour": {"pct": 95.0, "resets_at": self._at(h, 400 * 3600)},
+                  "seven_day": {"pct": 0.0}},
+        }) is TickOutcome.SWITCHED
+        assert h.active_number() == 2, "premise: the intermediate hop is 3 -> 2"
+
+        h.clock.advance(301.0)
+        # Account 1 now holds 80 points against the active's 5 and would win
+        # outright. Account 3 is left exactly as spent as when we walked away
+        # from it, so the 1-deep bar's `recovered` release cannot fire and the
+        # window is the only thing standing between the fleet and the cycle.
+        return h.tick_with_usage(self._drifting(h, 95.0, 20.0, 95.0))
+
+    def test_the_window_bars_every_account_left_inside_it(self, temp_home):
+        """Not just the last one. The 1-deep bar refuses `2 -> 3` and leaves
+        `2 -> 1` wide open, which is exactly how ping-pong became a 3-cycle."""
+        h = self._seed(temp_home, no_return_window_min=30.0)
+        assert self._two_hops_then(h) is TickOutcome.BLOCKED
+        assert h.active_number() == 2, (
+            f"went back to {h.active_number()} — an account this engine left "
+            "two hops and ten minutes ago, inside its own no-return window"
+        )
+
+    def test_zero_minutes_is_the_one_deep_behaviour(self, temp_home):
+        """The control, and the documented degenerate case: with the window
+        off, the same fleet takes the account it left two hops ago."""
+        h = self._seed(temp_home, no_return_window_min=0.0)
+        assert self._two_hops_then(h) is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+
+    def test_the_window_expires(self, temp_home):
+        """A bar with no release must at least have an end, or a long-running
+        engine barred by its own history could never move again."""
+        h = self._seed(temp_home, no_return_window_min=30.0)
+        assert self._two_hops_then(h) is TickOutcome.BLOCKED
+        h.clock.advance(31 * 60.0)
+        assert h.tick_with_usage(
+            self._drifting(h, 95.0, 20.0, 95.0)
+        ) is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+
+    # -- B: the hop budget --------------------------------------------------
+
+    def test_the_hop_budget_suppresses_and_announces(self, temp_home):
+        """The alarm, not the fix. It does not care which gate admitted a hop,
+        which is what makes it the one guard a future ranking bug cannot walk
+        around — and the distinct reason is what puts the churn in front of an
+        operator inside the hour instead of overnight."""
+        h = self._seed(temp_home, max_switches_per_hour=2, no_return_window_min=0.0)
+        for pcts in ((95.0, 20.0, 60.0), (60.0, 95.0, 20.0), (20.0, 60.0, 95.0)):
+            h.tick_with_usage({
+                str(i + 1): {"five_hour": {"pct": p,
+                                           "resets_at": self._at(h, 400 * 3600)},
+                             "seven_day": {"pct": 0.0}}
+                for i, p in enumerate(pcts)
+            })
+            h.clock.advance(301.0)
+
+        switches = [e for e in h.events if isinstance(e, SwitchEvent)]
+        assert len(switches) == 2, f"budget of 2 admitted {len(switches)} hops"
+        blocked = [
+            e for e in h.events
+            if isinstance(e, NoSwitchEvent) and e.reason == "hop-budget"
+        ]
+        assert blocked, "the ceiling was silent — an alarm nobody hears is not one"
+        assert "cap 2" in blocked[0].detail and "resumes in" in blocked[0].detail
+
+    def _fleet(self, h, *pcts) -> dict:
+        """The same drifting fleet, numbered by account rather than by role."""
+        return {
+            str(i + 1): {"five_hour": {"pct": p,
+                                       "resets_at": self._at(h, 400 * 3600)},
+                         "seven_day": {"pct": 0.0}}
+            for i, p in enumerate(pcts)
+        }
+
+    def test_the_budget_drains(self, temp_home):
+        """A ceiling that never lifts is a stall, so the window is rolling: an
+        hour after the hop that spent it, the same move is admitted."""
+        h = self._seed(temp_home, max_switches_per_hour=1, no_return_window_min=0.0)
+        assert h.tick_with_usage(self._fleet(h, 95.0, 20.0, 60.0)) is TickOutcome.SWITCHED
+        h.clock.advance(301.0)
+        assert h.tick_with_usage(self._fleet(h, 60.0, 95.0, 20.0)) is TickOutcome.NO_ACTION
+        h.clock.advance(3601.0)
+        assert h.tick_with_usage(self._fleet(h, 60.0, 95.0, 20.0)) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    # -- the guards must not re-break the equal-headroom stall fix ----------
+
+    def test_a_genuinely_better_account_is_still_reachable(self, temp_home):
+        """The regression that matters. `desperationPct` exists to unstick a
+        fleet whose accounts all report the same headroom through different
+        binding windows; three guards that refuse switches could easily hand
+        that stall straight back. Changed numbers, an account nobody has
+        recently left, budget unspent — the move must still be taken."""
+        h = self._seed(temp_home, desperation_pct=12.0)
+        frozen = self._incident(h)
+        assert h.tick_with_usage(frozen) is TickOutcome.SWITCHED
+        landed = h.active_number()
+
+        better = copy.deepcopy(frozen)
+        other = next(n for n in (2, 3) if n != landed)
+        better[str(other)]["five_hour"]["pct"] = 10.0   # 90 points, plainly better
+        h.clock.advance(301.0)
+        assert h.tick_with_usage(better) is TickOutcome.SWITCHED, (
+            "the anti-churn guards swallowed a real improvement — this is the "
+            "equal-headroom stall coming back through the side door"
+        )
+        assert h.active_number() == other
+
+    def test_at_limit_escapes_every_guard(self, temp_home):
+        """A dead active always escapes. All three guards are trigger-scoped
+        exactly like the cooldown, so a hard 100% is never trapped by them."""
+        h = self._seed(temp_home, max_switches_per_hour=1, no_return_window_min=30.0)
+        assert h.tick_with_usage(self._fleet(h, 95.0, 20.0, 60.0)) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+        # Budget spent, account 1 barred by the window, and the fingerprint
+        # planted so the no-progress guard would refuse this very snapshot.
+        at_limit = self._fleet(h, 20.0, 100.0, 70.0)
+        h.engine._mutate_state(
+            lambda st: st.__setitem__(
+                "lastSwitchFingerprint", _snapshot_fingerprint(at_limit, ())
+            )
+        )
+        h.clock.advance(1.0)   # still inside cooldown, window and budget
+        assert h.tick_with_usage(at_limit) is TickOutcome.SWITCHED
+        sw = [e for e in h.events if isinstance(e, SwitchEvent)][-1]
+        assert sw.trigger == "at-limit"

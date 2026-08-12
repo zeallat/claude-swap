@@ -55,6 +55,24 @@ class AutoSwitchSettings:
     # (10-15) is what unsticks a fleet whose accounts all report the same
     # headroom through different binding windows.
     desperation_pct: float = 3.0
+    # Anti-churn damping. A fleet whose accounts all sit inside the
+    # desperation band rotates once per cooldown forever, because the 1-deep
+    # no-return bar always leaves a third un-barred peer and an idle fleet
+    # re-derives the identical verdict from identical numbers every tick.
+    #
+    # `require_state_change` is the fundamental guard: a proactive switch is
+    # refused while the decision-relevant usage snapshot is byte-identical to
+    # the one that produced the last switch, because re-deciding on unchanged
+    # evidence cannot improve anything.
+    # `no_return_window_min` generalises the no-return bar from "the account
+    # we just left" to "every account left within this window", so the third
+    # peer stops being an escape hatch. 0 = the 1-deep legacy behaviour.
+    # `max_switches_per_hour` is the alarm rather than the fix: a ceiling on
+    # proactive hops that makes any future churn operator-visible within the
+    # hour instead of silently overnight.
+    require_state_change: bool = True
+    no_return_window_min: float = 30.0
+    max_switches_per_hour: int = 4
     include_api_key_accounts: bool = False
     unhealthy_ticks: int = 3
     # Comma-separated model display name(s) (e.g. "Fable" or "Fable,Opus"),
@@ -128,6 +146,19 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "desperationPct", "desperation_pct", "float", 0.0, 30.0,
             help="Below this active headroom, take any not-worse account as a last resort",
+        ),
+        SettingSpec(
+            "autoswitch", "requireStateChange", "require_state_change", "bool",
+            help="Refuse a proactive switch while the usage snapshot is unchanged",
+        ),
+        SettingSpec(
+            "autoswitch", "noReturnWindowMin", "no_return_window_min", "float",
+            lo=0.0, hi=720.0,
+            help="Bar every account left within this many minutes (0 = last one only)",
+        ),
+        SettingSpec(
+            "autoswitch", "maxSwitchesPerHour", "max_switches_per_hour", "int", 0, 240,
+            help="Ceiling on proactive switches per rolling hour (0 = no ceiling)",
         ),
         SettingSpec(
             "autoswitch", "strategy", "strategy", "choice",
